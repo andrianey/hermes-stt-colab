@@ -116,8 +116,12 @@ subprocess.Popen(["tailscaled", "--tun=userspace-networking", f"--state={TS_STAT
                  stdout=open("/content/ts/tailscaled.log", "w"), stderr=subprocess.STDOUT)
 time.sleep(8)
 
-proc = subprocess.Popen(["tailscale", "up", "--hostname=colab-stt", "--accept-dns=false"],
-                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+AUTHKEY = os.environ.get("TS_AUTHKEY", "").strip()
+up_cmd = (["tailscale", "up", f"--authkey={AUTHKEY}", "--hostname=colab-stt", "--accept-dns=false"]
+          if AUTHKEY else
+          ["tailscale", "up", "--hostname=colab-stt", "--accept-dns=false"])
+say("joining tailnet" + (" with authkey" if AUTHKEY else " (interactive: watch for LOGIN_URL)"))
+proc = subprocess.Popen(up_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, bufsize=1)
 login = ""
 t0 = time.time()
