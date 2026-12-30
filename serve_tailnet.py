@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Colab: serve whisper-large-v3-turbo, join the tailnet as colab-stt, publish on :8080.
+
+Runs headless end to end so a single cell can start it:
+  !curl -fsSL -o /content/s.py <raw url of this file> && !python /content/s.py
+
+Prints LOGIN_URL=<...> when Tailscale wants the browser, then TAILNET_JOINED,
+then SERVE_DONE, then blocks (the API server must keep the process alive).
+"""
+import glob
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+PY = sys.executable
+TS_SOCK = "/content/ts/tailscaled.sock"
+TS_STATE = "/content/ts/tailscaled.state"
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def pip(*args):
+    subprocess.run([PY, "-m", "pip", "install", "-q", *args], check=False)
+
+
+say("[1/6] installing packages")
+pip("faster-whisper", "fastapi", "uvicorn", "python-multipart", "requests")
+pip("nvidia-cudnn-cu12==9.*", "nvidia-cublas-cu12")
+
+libs = []
+for pat in ("/usr/local/lib/python3*/dist-packages/nvidia/cudnn/lib",
+            "/usr/local/lib/python3*/dist-packages/nvidia/cublas/lib"):
+    libs += glob.glob(pat)
+os.environ["LD_LIBRARY_PATH"] = ":".join(libs) + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+say(f"[2/6] cudnn/cublas libs: {len(libs)}")
+
+import numpy as np
+import requests
+from faster_whisper import WhisperModel
+
+model = None
+try:
+    model = WhisperModel("large-v3-turbo", device="cuda", compute_type="float16")
+    say("[3/6] model loaded on cuda fp16")
+except Exception as exc:
+    say(f"[3/6] cuda failed ({type(exc).__name__}: {str(exc)[:120]}), falling back to cpu int8")
+    model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8", cpu_threads=4)
+
+
+def transcribe(path, language=""):
+    segs, _ = model.transcribe(path, language=(language or None), beam_size=1, vad_filter=True)
+    return " ".join(s.text.strip() for s in segs).strip()
+
+
+sample = "/content/jfk.wav"
+if not os.path.exists(sample):
+    subprocess.run(["curl", "-sL", "-o", sample,
+                    "https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav"], check=False)
+dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "csv=p=0", sample], capture_output=True, text=True).stdout.strip() or 0)
+t0 = time.time()
+txt = transcribe(sample, "en")
+el = time.time() - t0
+say(f"[4/6] SPEED {dur:.1f}s audio in {el:.2f}s = {dur/el:.1f}x realtime")
+
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.responses import JSONResponse
+import tempfile
+import uvicorn
+
+app = FastAPI()
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "device": str(model.model.device)}
+
+
+@app.post("/v1/audio/transcriptions")
+async def tx(file: UploadFile = File(...), model_name: str = Form("", alias="model"),
+             language: str = Form("")):
+    data = await file.read()
+    suffix = os.path.splitext(file.filename or "a.wav")[1] or ".wav"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as fh:
+        fh.write(data)
+        path = fh.name
+    try:
+        text = transcribe(path, language)
+    except Exception as exc:
+        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return {"text": text}
+
+
+threading.Thread(target=lambda: uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning"),
+                 daemon=True).start()
+time.sleep(5)
+requests.get("http://127.0.0.1:8000/health", timeout=15).raise_for_status()
+say("[5/6] SERVER_UP on :8000")
+
+say("[6/6] installing tailscale")
+subprocess.run("curl -fsSL https://tailscale.com/install.sh | sh", shell=True, check=False)
+os.makedirs("/content/ts", exist_ok=True)
+env = dict(os.environ, TS_SOCKET=TS_SOCK)
+subprocess.Popen(["tailscaled", "--tun=userspace-networking", f"--state={TS_STATE}",
+                  f"--socket={TS_SOCK}"],
+                 stdout=open("/content/ts/tailscaled.log", "w"), stderr=subprocess.STDOUT)
+time.sleep(8)
+
+proc = subprocess.Popen(["tailscale", "up", "--hostname=colab-stt", "--accept-dns=false"],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, bufsize=1)
+login = ""
+t0 = time.time()
+while time.time() - t0 < 60:
+    line = proc.stdout.readline()
+    if not line:
+        break
+    say(line.rstrip())
+    m = re.search(r"https://login\.tailscale\.com/\S+", line)
+    if m:
+        login = m.group(0)
+        say("LOGIN_URL=" + login)
+        break
+
+for _ in range(150):
+    st = subprocess.run(["tailscale", "status"], env=env, capture_output=True, text=True).stdout
+    if st.strip() and "Logged out" not in st:
+        say(st)
+        say("TAILNET_JOINED")
+        break
+    time.sleep(4)
+else:
+    say("TAILNET_TIMEOUT")
+    sys.exit(1)
+
+r = subprocess.run(["tailscale", "serve", "--bg", "--http=8080", "http://127.0.0.1:8000"],
+                   env=env, capture_output=True, text=True)
+say(r.stdout.strip() or "")
+say(r.stderr.strip() or "")
+say(subprocess.run(["tailscale", "serve", "status"], env=env, capture_output=True, text=True).stdout)
+say("SERVE_DONE")
+
+while True:
+    time.sleep(3600)
