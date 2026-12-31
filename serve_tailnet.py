@@ -52,8 +52,16 @@ except Exception as exc:
     model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8", cpu_threads=4)
 
 
+def decode(path):
+    """ffmpeg -> 16 kHz mono float32 (bypasses PyAV; av>=19 dropped av.open(metadata_errors=...))."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "f32le",
+                          "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype=np.float32)
+
+
 def transcribe(path, language=""):
-    segs, _ = model.transcribe(path, language=(language or None), beam_size=1, vad_filter=True)
+    audio = decode(path) if isinstance(path, str) else path
+    segs, _ = model.transcribe(audio, language=(language or None), beam_size=1, vad_filter=True)
     return " ".join(s.text.strip() for s in segs).strip()
 
 
