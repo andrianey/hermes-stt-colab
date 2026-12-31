@@ -140,19 +140,27 @@ up_cmd = (["tailscale", "up", f"--authkey={AUTHKEY}", "--hostname=colab-stt", "-
 say("joining tailnet" + (" with authkey" if AUTHKEY else " (interactive: watch for LOGIN_URL)"))
 proc = subprocess.Popen(up_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, bufsize=1)
+_up_lines = []
+threading.Thread(target=lambda: [_up_lines.append(l.rstrip()) for l in proc.stdout],
+                 daemon=True).start()
+
+def _drain():
+    while _up_lines:
+        say(_up_lines.pop(0))
+
 login = ""
 t0 = time.time()
-while time.time() - t0 < 60:
-    line = proc.stdout.readline()
-    if not line:
+while time.time() - t0 < 45:
+    time.sleep(2)
+    _drain()
+    for line in list(_up_lines):
+        if "https://login.tailscale.com" in line:
+            login = line.strip()
+    st = subprocess.run(["tailscale", "status"], env=env, capture_output=True, text=True).stdout
+    if st.strip() and "Logged out" not in st:
         break
-    say(line.rstrip())
-    m = re.search(r"https://login\.tailscale\.com/\S+", line)
-    if m:
-        login = m.group(0)
-        say("LOGIN_URL=" + login)
+    if login:
         break
-
 for _ in range(150):
     st = subprocess.run(["tailscale", "status"], env=env, capture_output=True, text=True).stdout
     if st.strip() and "Logged out" not in st:
