@@ -127,11 +127,24 @@ say("[5/6] SERVER_UP on :8000")
 say("[6/6] installing tailscale")
 subprocess.run("curl -fsSL https://tailscale.com/install.sh | sh", shell=True, check=False)
 os.makedirs("/content/ts", exist_ok=True)
-env = dict(os.environ, TS_SOCKET=TS_SOCK)
+os.makedirs("/var/run/tailscale", exist_ok=True)
+os.makedirs("/var/lib/tailscale", exist_ok=True)
+# Cloud Colab has no systemd, so the daemon must be started by hand. Use the
+# DEFAULT socket/state paths: the CLI ignores TS_SOCKET, so a custom --socket
+# made every later `tailscale status/up/serve` call fail with
+# "dial unix /var/run/tailscale/tailscaled.sock: no such file or directory".
+TS_SOCK = "/var/run/tailscale/tailscaled.sock"
+TS_STATE = "/var/lib/tailscale/tailscaled.state"
+subprocess.run("pkill -f tailscaled 2>/dev/null; sleep 1", shell=True, check=False)
 subprocess.Popen(["tailscaled", "--tun=userspace-networking", f"--state={TS_STATE}",
                   f"--socket={TS_SOCK}"],
                  stdout=open("/content/ts/tailscaled.log", "w"), stderr=subprocess.STDOUT)
-time.sleep(8)
+env = dict(os.environ)
+for _ in range(30):
+    if os.path.exists(TS_SOCK):
+        break
+    time.sleep(1)
+say(f"tailscaled socket: {'up' if os.path.exists(TS_SOCK) else 'MISSING'}")
 
 AUTHKEY = os.environ.get("TS_AUTHKEY", "").strip()
 up_cmd = (["tailscale", "up", f"--authkey={AUTHKEY}", "--hostname=colab-stt", "--accept-dns=false"]
