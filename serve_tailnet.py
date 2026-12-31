@@ -34,10 +34,19 @@ pip("nvidia-cudnn-cu12==9.*", "nvidia-cublas-cu12")
 
 libs = []
 for pat in ("/usr/local/lib/python3*/dist-packages/nvidia/cudnn/lib",
-            "/usr/local/lib/python3*/dist-packages/nvidia/cublas/lib"):
+            "/usr/local/lib/python3*/dist-packages/nvidia/cublas/lib",
+            "/usr/lib/python3*/dist-packages/nvidia/cudnn/lib",
+            "/usr/lib/python3*/dist-packages/nvidia/cublas/lib",
+            "/content/nvidia/cudnn/lib", "/content/nvidia/cublas/lib"):
     libs += glob.glob(pat)
-os.environ["LD_LIBRARY_PATH"] = ":".join(libs) + ":" + os.environ.get("LD_LIBRARY_PATH", "")
 say(f"[2/6] cudnn/cublas libs: {len(libs)}")
+# The dynamic linker reads LD_LIBRARY_PATH only at process start, so re-exec once with it set.
+_ld = os.environ.get("LD_LIBRARY_PATH", "")
+if libs and not os.environ.get("HERMES_STT_REEXEC"):
+    os.environ["HERMES_STT_REEXEC"] = "1"
+    os.environ["LD_LIBRARY_PATH"] = ":".join(libs) + (":" + _ld if _ld else "")
+    say("[2/6] re-exec with LD_LIBRARY_PATH so ctranslate2 can dlopen libcublas.so.12")
+    os.execve(sys.executable, [sys.executable] + sys.argv, os.environ)
 
 import numpy as np
 import requests
